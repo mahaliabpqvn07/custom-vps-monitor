@@ -31,8 +31,9 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 if command -v apt-get >/dev/null 2>&1; then
-  apt-get update -y
-  apt-get install -y bash curl python3 ca-certificates
+#  apt-get update -y
+#  apt-get install -y bash curl python3 ca-certificates
+apt-get install -y --no-install-recommends bash curl python3 ca-certificates
 elif command -v apk >/dev/null 2>&1; then
   apk add --no-cache bash curl python3 ca-certificates
 elif command -v dnf >/dev/null 2>&1; then
