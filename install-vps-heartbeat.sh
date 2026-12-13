@@ -106,39 +106,17 @@ send_heartbeat() {
     cpu_usage="$(awk -v t1="$cpu1" -v i1="$idle1" -v t2="$cpu2" -v i2="$idle2" 'BEGIN{dt=t2-t1; di=i2-i1; if(dt>0) printf "%.1f%%",100*(dt-di)/dt; else print "unknown"}')"
     os_name="$(. /etc/os-release 2>/dev/null; printf '%s' "${PRETTY_NAME:-unknown}")"
     if command -v docker >/dev/null 2>&1; then
-        if docker inspect -f '{{.State.Running}}' uam_1 2>/dev/null | grep -qx true; then uam="running"
-        elif docker inspect uam_1 >/dev/null 2>&1; then uam="stopped"
-        else uam="not_found"; fi
-    else uam="docker_unavailable"; fi
-    # Detect UAM running in the known tmux session and Docker containers based on the requested image.
-    tmux_uam=0; docker_ids=""; docker_count=0
-    uam_threads=0; uam_pbkey=""; uam_terminal=""; uam_version=""; uam_uptime=""; uam_processed=""; uam_logs=""
-    if command -v tmux >/dev/null 2>&1 && tmux has-session -t Utopia 2>/dev/null; then
-        tmux_uam=1
-        uam_threads=1
-        tmux_pbkey="$(cat /opt/uam/PBKEY.txt 2>/dev/null || cat "$HOME/PBKEY.txt" 2>/dev/null || cat "$PWD/PBKEY.txt" 2>/dev/null || true)"
-        tmux_version="$(/opt/uam/uam --version 2>&1 || true)"
-        tmux_block="$(sudo -n tail -n 500 /root/miner.log 2>&1 | grep -v "sendto: Invalid argument" | awk '/Processed block/ {block=$NF} END {print block}')"
-        tmux_log="$(sudo -n tail -n 100 /root/miner.log 2>&1 || true)"
-        uam_processed="Tmux UAM - ${tmux_block:-—}"
-        uam_logs="===== Tmux UAM ====="$'\n'"$tmux_log"
-        tmux_created="$(sudo -n tmux list-sessions -F '#{session_name} #{session_created}' 2>/dev/null | awk '$1 == "Utopia" {print $2; exit}')"
-        if [[ "$tmux_created" =~ ^[0-9]+$ ]]; then
-            elapsed=$(( $(date +%s) - tmux_created )); (( elapsed < 0 )) && elapsed=0
-            days=$((elapsed / 86400))
-            hours=$(((elapsed % 86400) / 3600))
-            uam_uptime="$days day$([ "$days" -ne 1 ] && echo "s") - $hours hour$([ "$hours" -ne 1 ] && echo "s")"
-        else
-            uam_uptime="Tmux UAM: không đọc được thời điểm tạo session Utopia (cần quyền sudo tmux)"
-        fi
-        tmux_pbkey="$(printf '%s' "$tmux_pbkey" | tr '\r\n' '  ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
-        tmux_version="$(printf '%s' "$tmux_version" | tr '\r\n' '  ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
-        uam_terminal="Tmux UAM"
-        uam_pbkey="Tmux UAM: ${tmux_pbkey:-không đọc được PBKEY.txt}"
-        uam_version="Tmux UAM: ${tmux_version:-không đọc được version}"
-    fi
-    if command -v docker >/dev/null 2>&1; then
-        docker_ids="$(docker ps -aq --filter ancestor=debian:bookworm-slim 2>/dev/null || true)"
+        # Include the original image and both additional UAM images.
+        docker_images=(
+            "debian:bookworm-slim"
+            "tuanna9414/uam:latest"
+            "tuanna9414/uam_u:latest"
+        )
+        docker_ids="$(
+            for image in "${docker_images[@]}"; do
+                docker ps -aq --filter "ancestor=$image" 2>/dev/null || true
+            done | awk 'NF && !seen[$0]++'
+        )"
         if [[ -n "$docker_ids" ]]; then
             docker_count="$(printf '%s\n' "$docker_ids" | awk 'NF {n++} END {print n+0}')"
             uam_threads=$((uam_threads + docker_count))
@@ -154,8 +132,12 @@ send_heartbeat() {
                 uam_pbkey+="${uam_pbkey:+$'\n'}Docker ${container_name}: ${container_pbkey:-không đọc được PBKEY}"
                 uam_version+="${uam_version:+$'\n'}Docker ${container_name}: ${container_version:-không đọc được version}"
             done <<< "$docker_ids"
-            # Uptime is reported for each currently running container, including its name.
-            docker_running="$(docker ps --filter ancestor=debian:bookworm-slim --format '{{.Names}}|{{.Status}}' 2>/dev/null || true)"
+            # Uptime and logs for running containers from any supported UAM image.
+            docker_running="$(
+                for image in "${docker_images[@]}"; do
+                    docker ps --filter "ancestor=$image" --format '{{.Names}}|{{.Status}}' 2>/dev/null || true
+                done | awk 'NF && !seen[$0]++'
+            )"
             while IFS='|' read -r docker_name docker_status; do
                 [[ -n "$docker_name" ]] || continue
                 docker_status="$(printf '%s' "$docker_status" | sed 's/^Up //')"
