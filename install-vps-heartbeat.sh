@@ -89,7 +89,8 @@ TOKEN="$(cat "$TOKEN_FILE")"
 
 send_heartbeat() {
     local host uptime load memory disk uam cpu_model cpu_cores cpu_usage ram_total ram_used os_name disk_total disk_used
-    local uam_threads uam_pbkey uam_terminal uam_version uam_uptime uam_processed uam_logs tmux_uam docker_ids docker_count container container_name container_pbkey container_version tmux_pbkey tmux_version tmux_created elapsed docker_running docker_name docker_status tmux_block docker_block tmux_log
+    local net_interface net_rx_before net_tx_before net_rx_after net_tx_after net_inbound net_outbound
+    local uam_threads uam_pbkey uam_terminal uam_version uam_uptime uam_processed uam_logs tmux_uam docker_ids docker_count container container_name container_pbkey container_version tmux_pbkey tmux_version tmux_created elapsed docker_running docker_name docker_status tmux_block docker_block tmux_log container_image
     host="$(hostname 2>/dev/null || echo unknown)"
     uptime="$(cut -d' ' -f1 /proc/uptime 2>/dev/null | cut -d. -f1)"; uptime="${uptime:-0}"
     load="$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo unknown)"
@@ -98,11 +99,32 @@ send_heartbeat() {
     read -r disk_total disk_used < <(df -hP / 2>/dev/null | awk 'NR==2 {print $2, $3}')
     cpu_model="$(awk -F: '/model name|Hardware/ {gsub(/^[ \t]+/,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null)"; cpu_model="${cpu_model:-unknown}"
     cpu_cores="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
-    # Sample CPU utilization over one second using /proc/stat.
+    # Select the default-route interface; fall back to aggregate non-loopback interfaces.
+    net_interface="$(awk '$2 == "00000000" {print $1; exit}' /proc/net/route 2>/dev/null)"
+    get_net_bytes() {
+        awk -F: -v iface="$net_interface" '
+            function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+            NR > 2 {
+                name=trim($1)
+                if (name == "lo") next
+                if (iface != "" && name != iface) next
+                split(trim($2), v, /[[:space:]]+/)
+                rx += v[1]
+                tx += v[9]
+            }
+            END { printf "%.0f %.0f\n", rx, tx }
+        ' /proc/net/dev 2>/dev/null
+    }
+    read -r net_rx_before net_tx_before < <(get_net_bytes)
+    # Sample CPU and network counters over the same one-second interval.
     read -r cpu1 idle1 < <(awk '/^cpu / {idle=$5+$6; total=0; for(i=2;i<=NF;i++) total+=$i; print total,idle; exit}' /proc/stat)
     sleep 1
     read -r cpu2 idle2 < <(awk '/^cpu / {idle=$5+$6; total=0; for(i=2;i<=NF;i++) total+=$i; print total,idle; exit}' /proc/stat)
+    read -r net_rx_after net_tx_after < <(get_net_bytes)
     cpu_usage="$(awk -v t1="$cpu1" -v i1="$idle1" -v t2="$cpu2" -v i2="$idle2" 'BEGIN{dt=t2-t1; di=i2-i1; if(dt>0) printf "%.1f%%",100*(dt-di)/dt; else print "unknown"}')"
+    net_interface="${net_interface:-all-non-loopback}"
+    net_inbound="$(awk -v b1="${net_rx_before:-0}" -v b2="${net_rx_after:-0}" 'BEGIN{d=b2-b1; if(d<0)d=0; printf "%.1f KB/s (%.2f Mbps)",d/1024,d*8/1000000}')"
+    net_outbound="$(awk -v b1="${net_tx_before:-0}" -v b2="${net_tx_after:-0}" 'BEGIN{d=b2-b1; if(d<0)d=0; printf "%.1f KB/s (%.2f Mbps)",d/1024,d*8/1000000}')"
     os_name="$(. /etc/os-release 2>/dev/null; printf '%s' "${PRETTY_NAME:-unknown}")"
     if command -v docker >/dev/null 2>&1; then
         # Recognize the legacy uam_1 container and all supported Docker UAM images.
@@ -156,12 +178,31 @@ send_heartbeat() {
             while IFS= read -r container; do
                 [[ -n "$container" ]] || continue
                 container_name="$(docker inspect -f '{{.Name}}' "$container" 2>/dev/null | sed 's#^/##')"; container_name="${container_name:-$container}"
+                container_image="$(docker inspect -f '{{.Config.Image}}' "$container" 2>/dev/null || true)"
+                container_image="${container_image:-không đọc được image}"
                 container_pbkey="$(docker exec "$container" printenv PBKEY 2>/dev/null || true)"
-                container_version="$(docker exec "$container" ./opt/uam/uam --version 2>&1 || true)"
+                if [[ -z "$container_pbkey" ]]; then
+                    container_pbkey="$(docker exec "$container" printenv WALLET 2>/dev/null || true)"
+                fi
+                # Ignore docker exec errors (for example, missing executable path).
+                # Try the relative path first, then the absolute path; only keep
+                # version output when the command exits successfully.
+                if container_version="$(docker exec "$container" ./opt/uam/uam --version 2>/dev/null)"; then
+                    :
+                else
+                    container_version=""
+                fi
+                if [[ -z "$container_version" ]]; then
+                    if container_version="$(docker exec "$container" /opt/uam/uam --version 2>/dev/null)"; then
+                        :
+                    else
+                        container_version=""
+                    fi
+                fi
                 container_pbkey="$(printf '%s' "$container_pbkey" | tr '\r\n' '  ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
                 container_version="$(printf '%s' "$container_version" | tr '\r\n' '  ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
-                uam_pbkey+="${uam_pbkey:+$'\n'}Docker ${container_name}: ${container_pbkey:-không đọc được PBKEY}"
-                uam_version+="${uam_version:+$'\n'}Docker ${container_name}: ${container_version:-không đọc được version}"
+                uam_pbkey+="${uam_pbkey:+$'\n'}Docker ${container_name}: ${container_pbkey:-không đọc được PBKEY/WALLET}"
+                uam_version+="${uam_version:+$'\n'}Docker ${container_name} | Image: ${container_image} | Version: ${container_version:-không đọc được version}"
             done <<< "$docker_ids"
             # Uptime is reported for each currently running container, including its name.
             docker_running=""
@@ -197,12 +238,16 @@ send_heartbeat() {
       --data-urlencode "uam_threads=$uam_threads" --data-urlencode "uam_pbkey=$uam_pbkey" \
       --data-urlencode "uam_terminal=$uam_terminal" --data-urlencode "uam_version=$uam_version" \
       --data-urlencode "uam_uptime=$uam_uptime" --data-urlencode "uam_processed=$uam_processed" \
-      --data-urlencode "uam_logs=$uam_logs" >/dev/null
+      --data-urlencode "uam_logs=$uam_logs" \
+      --data-urlencode "network_interface=$net_interface" \
+      --data-urlencode "network_inbound=$net_inbound" \
+      --data-urlencode "network_outbound=$net_outbound" >/dev/null
 }
 while true; do
     if ! send_heartbeat; then echo "$(date -Is) heartbeat failed for $AGENT_ID" >&2; fi
     sleep "$INTERVAL"
 done
+
 VPSMON_AGENT_SCRIPT_EOF_7C9A2D
 chmod 700 /usr/local/bin/vps-heartbeat.sh
 
