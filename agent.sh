@@ -103,7 +103,7 @@ send_heartbeat() {
         uam_logs="===== Tmux UAM ====="$'\n'"$tmux_log"
         # Keep the Tmux screen capture separate from UAM logs. Docker UAM does not use this field.
         tmux_screenshot_file="/tmp/utopia-screenshot.txt"
-	sudo rm -rf $tmux_screenshot_file
+		sudo rm -rf $tmux_screenshot_file
         sudo -n tmux resize-window -t Utopia -x 200 -y 60 2>/dev/null || true
         sudo -n tmux capture-pane -t Utopia -p > "$tmux_screenshot_file" 2>/dev/null || true
         uam_screenshot="$(cat "$tmux_screenshot_file" 2>/dev/null || true)"
@@ -137,6 +137,27 @@ send_heartbeat() {
                 container_name="$(docker inspect -f '{{.Name}}' "$container" 2>/dev/null | sed 's#^/##')"; container_name="${container_name:-$container}"
                 container_image="$(docker inspect -f '{{.Config.Image}}' "$container" 2>/dev/null || true)"
                 container_image="${container_image:-không đọc được image}"
+				# Docker UAM Screenshot - chỉ áp dụng image tuanna9414/uam_u:latest
+				if [[ "$container_image" == "tuanna9414/uam_u:latest" ]]; then
+				    # Resize Tmux bên trong container
+				    docker exec "$container" tmux resize-window \
+				        -t Utopia -x 200 -y 60 >/dev/null 2>&1 || true
+				
+				    # Capture screenshot và lưu bên trong container
+				    docker exec "$container" sh -c \
+				        'tmux capture-pane -t Utopia -p > /tmp/utopia-screenshot.txt' \
+				        >/dev/null 2>&1 || true
+				
+				    # Đọc screenshot từ container và gửi lên Server
+				    container_screenshot="$(
+				        docker exec "$container" sh -c \
+				        'cat /tmp/utopia-screenshot.txt' 2>/dev/null || true
+				    )"
+				
+				    if [[ -n "$container_screenshot" ]]; then
+				        uam_screenshot+="${uam_screenshot:+$'\n'}===== Docker ${container_name} ====="$'\n'"$container_screenshot"
+				    fi
+				fi
                 container_pbkey="$(docker exec "$container" printenv PBKEY 2>/dev/null || true)"
                 if [[ -z "$container_pbkey" ]]; then
                     container_pbkey="$(docker exec "$container" printenv WALLET 2>/dev/null || true)"
