@@ -90,7 +90,7 @@ TOKEN="$(cat "$TOKEN_FILE")"
 send_heartbeat() {
     local host uptime load memory disk uam cpu_model cpu_cores cpu_usage ram_total ram_used os_name disk_total disk_used
     local net_interface net_rx_before net_tx_before net_rx_after net_tx_after net_inbound net_outbound
-    local uam_threads uam_pbkey uam_terminal uam_version uam_uptime uam_processed uam_logs tmux_uam docker_ids docker_count container container_name container_pbkey container_version tmux_pbkey tmux_version tmux_created elapsed docker_running docker_name docker_status tmux_block docker_block tmux_log container_image
+    local uam_threads uam_pbkey uam_terminal uam_version uam_uptime uam_processed uam_logs uam_screenshot tmux_uam docker_ids docker_count container container_name container_pbkey container_version tmux_pbkey tmux_version tmux_created elapsed docker_running docker_name docker_status tmux_block docker_block tmux_log container_image
     host="$(hostname 2>/dev/null || echo unknown)"
     uptime="$(cut -d' ' -f1 /proc/uptime 2>/dev/null | cut -d. -f1)"; uptime="${uptime:-0}"
     load="$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo unknown)"
@@ -140,7 +140,7 @@ send_heartbeat() {
     else uam="docker_unavailable"; fi
     # Detect UAM running in the known tmux session and Docker containers based on the requested image.
     tmux_uam=0; docker_ids=""; docker_count=0
-    uam_threads=0; uam_pbkey=""; uam_terminal=""; uam_version=""; uam_uptime=""; uam_processed=""; uam_logs=""
+    uam_threads=0; uam_pbkey=""; uam_terminal=""; uam_version=""; uam_uptime=""; uam_processed=""; uam_logs=""; uam_screenshot=""
     if command -v tmux >/dev/null 2>&1 && tmux has-session -t Utopia 2>/dev/null; then
         tmux_uam=1
         uam_threads=1
@@ -150,25 +150,16 @@ send_heartbeat() {
         tmux_log="$(sudo -n tail -n 100 /root/miner.log 2>&1 || true)"
         uam_processed="Tmux UAM - ${tmux_block:-—}"
         uam_logs="===== Tmux UAM ====="$'\n'"$tmux_log"
+        # Keep the Tmux screen capture separate from UAM logs. Docker UAM does not use this field.
+        tmux_screenshot_file="/tmp/utopia-screenshot.txt"
+	sudo rm -rf $tmux_screenshot_file
+        sudo -n tmux resize-window -t Utopia -x 200 -y 60 2>/dev/null || true
+        sudo -n tmux capture-pane -t Utopia -p > "$tmux_screenshot_file" 2>/dev/null || true
+        uam_screenshot="$(cat "$tmux_screenshot_file" 2>/dev/null || true)"
         tmux_created="$(sudo -n tmux list-sessions -F '#{session_name} #{session_created}' 2>/dev/null | awk '$1 == "Utopia" {print $2; exit}')"
         if [[ "$tmux_created" =~ ^[0-9]+$ ]]; then
             elapsed=$(( $(date +%s) - tmux_created )); (( elapsed < 0 )) && elapsed=0
-            days=$((elapsed / 86400))
-            hours=$(((elapsed % 86400) / 3600))
-            
-            if (( days == 1 )); then
-                day_unit="day"
-            else
-                day_unit="days"
-            fi
-            
-            if (( hours == 1 )); then
-                hour_unit="hour"
-            else
-                hour_unit="hours"
-            fi
-            
-            uam_uptime="${days} ${day_unit} - ${hours} ${hour_unit}"
+            uam_uptime="$((elapsed/86400)) ngày - $(((elapsed%86400)/3600)) giờ"
         else
             uam_uptime="Tmux UAM: không đọc được thời điểm tạo session Utopia (cần quyền sudo tmux)"
         fi
@@ -254,6 +245,7 @@ send_heartbeat() {
       --data-urlencode "uam_terminal=$uam_terminal" --data-urlencode "uam_version=$uam_version" \
       --data-urlencode "uam_uptime=$uam_uptime" --data-urlencode "uam_processed=$uam_processed" \
       --data-urlencode "uam_logs=$uam_logs" \
+      --data-urlencode "uam_screenshot=$uam_screenshot" \
       --data-urlencode "network_interface=$net_interface" \
       --data-urlencode "network_inbound=$net_inbound" \
       --data-urlencode "network_outbound=$net_outbound" >/dev/null
