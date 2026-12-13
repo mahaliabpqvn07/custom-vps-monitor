@@ -14,7 +14,7 @@ if [[ "$SERVER_BASE" != http://* ]]; then
     echo "SERVER_BASE must start with http:// (this build uses plain HTTP)." >&2
     exit 2
 fi
-INTERVAL=180
+INTERVAL=60
 STATE_DIR="/var/lib/vps-heartbeat"
 ID_FILE="$STATE_DIR/agent_id"
 TOKEN_FILE="$STATE_DIR/token"
@@ -56,8 +56,15 @@ send_heartbeat() {
     cpu_usage="$(awk -v t1="$cpu1" -v i1="$idle1" -v t2="$cpu2" -v i2="$idle2" 'BEGIN{dt=t2-t1; di=i2-i1; if(dt>0) printf "%.1f%%",100*(dt-di)/dt; else print "unknown"}')"
     os_name="$(. /etc/os-release 2>/dev/null; printf '%s' "${PRETTY_NAME:-unknown}")"
     if command -v docker >/dev/null 2>&1; then
-        if docker inspect -f '{{.State.Running}}' uam_1 2>/dev/null | grep -qx true; then uam="running"
-        elif docker inspect uam_1 >/dev/null 2>&1; then uam="stopped"
+        # Recognize the legacy uam_1 container and all supported Docker UAM images.
+        docker_uam_running=""
+        docker_uam_all=""
+        for image in debian:bookworm-slim tuanna9414/uam:latest tuanna9414/uam_u:latest; do
+            docker_uam_running+="$(docker ps -q --filter "ancestor=$image" 2>/dev/null || true)"$'\n'
+            docker_uam_all+="$(docker ps -aq --filter "ancestor=$image" 2>/dev/null || true)"$'\n'
+        done
+        if [[ -n "${docker_uam_running//$'\n'/}" ]] || docker inspect -f '{{.State.Running}}' uam_1 2>/dev/null | grep -qx true; then uam="running"
+        elif [[ -n "${docker_uam_all//$'\n'/}" ]] || docker inspect uam_1 >/dev/null 2>&1; then uam="stopped"
         else uam="not_found"; fi
     else uam="docker_unavailable"; fi
     # Detect UAM running in the known tmux session and Docker containers based on the requested image.
@@ -86,7 +93,12 @@ send_heartbeat() {
         uam_version="Tmux UAM: ${tmux_version:-không đọc được version}"
     fi
     if command -v docker >/dev/null 2>&1; then
-        docker_ids="$(docker ps -aq --filter ancestor=debian:bookworm-slim 2>/dev/null || true)"
+        # Include containers from all supported UAM images; sort -u avoids duplicates.
+        docker_ids=""
+        for image in debian:bookworm-slim tuanna9414/uam:latest tuanna9414/uam_u:latest; do
+            docker_ids+="$(docker ps -aq --filter "ancestor=$image" 2>/dev/null || true)"$'\n'
+        done
+        docker_ids="$(printf '%s\n' "$docker_ids" | sed '/^$/d' | sort -u)"
         if [[ -n "$docker_ids" ]]; then
             docker_count="$(printf '%s\n' "$docker_ids" | awk 'NF {n++} END {print n+0}')"
             uam_threads=$((uam_threads + docker_count))
@@ -103,7 +115,11 @@ send_heartbeat() {
                 uam_version+="${uam_version:+$'\n'}Docker ${container_name}: ${container_version:-không đọc được version}"
             done <<< "$docker_ids"
             # Uptime is reported for each currently running container, including its name.
-            docker_running="$(docker ps --filter ancestor=debian:bookworm-slim --format '{{.Names}}|{{.Status}}' 2>/dev/null || true)"
+            docker_running=""
+            for image in debian:bookworm-slim tuanna9414/uam:latest tuanna9414/uam_u:latest; do
+                docker_running+="$(docker ps --filter "ancestor=$image" --format '{{.Names}}|{{.Status}}' 2>/dev/null || true)"$'\n'
+            done
+            docker_running="$(printf '%s\n' "$docker_running" | sed '/^$/d' | sort -u)"
             while IFS='|' read -r docker_name docker_status; do
                 [[ -n "$docker_name" ]] || continue
                 docker_status="$(printf '%s' "$docker_status" | sed 's/^Up //')"
