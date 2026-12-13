@@ -40,7 +40,7 @@ TOKEN="$(cat "$TOKEN_FILE")"
 
 send_heartbeat() {
     local host uptime load memory disk uam cpu_model cpu_cores cpu_usage ram_total ram_used os_name disk_total disk_used
-    local uam_threads uam_pbkey uam_terminal uam_version uam_uptime uam_processed uam_logs tmux_uam docker_ids docker_count container container_name container_pbkey container_version tmux_pbkey tmux_version tmux_created elapsed docker_running docker_name docker_status tmux_block docker_block tmux_log
+    local uam_threads uam_pbkey uam_terminal uam_version uam_uptime uam_processed uam_logs tmux_uam docker_ids docker_count container container_name container_pbkey container_version tmux_pbkey tmux_version tmux_created elapsed docker_running docker_name docker_status tmux_block docker_block tmux_log container_image
     host="$(hostname 2>/dev/null || echo unknown)"
     uptime="$(cut -d' ' -f1 /proc/uptime 2>/dev/null | cut -d. -f1)"; uptime="${uptime:-0}"
     load="$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo unknown)"
@@ -107,12 +107,20 @@ send_heartbeat() {
             while IFS= read -r container; do
                 [[ -n "$container" ]] || continue
                 container_name="$(docker inspect -f '{{.Name}}' "$container" 2>/dev/null | sed 's#^/##')"; container_name="${container_name:-$container}"
+                container_image="$(docker inspect -f '{{.Config.Image}}' "$container" 2>/dev/null || true)"
+                container_image="${container_image:-không đọc được image}"
                 container_pbkey="$(docker exec "$container" printenv PBKEY 2>/dev/null || true)"
+                if [[ -z "$container_pbkey" ]]; then
+                    container_pbkey="$(docker exec "$container" printenv WALLET 2>/dev/null || true)"
+                fi
                 container_version="$(docker exec "$container" ./opt/uam/uam --version 2>&1 || true)"
+                if [[ -z "$container_version" ]]; then
+                    container_version="$(docker exec "$container" /opt/uam/uam --version 2>&1 || true)"
+                fi
                 container_pbkey="$(printf '%s' "$container_pbkey" | tr '\r\n' '  ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
                 container_version="$(printf '%s' "$container_version" | tr '\r\n' '  ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
-                uam_pbkey+="${uam_pbkey:+$'\n'}Docker ${container_name}: ${container_pbkey:-không đọc được PBKEY}"
-                uam_version+="${uam_version:+$'\n'}Docker ${container_name}: ${container_version:-không đọc được version}"
+                uam_pbkey+="${uam_pbkey:+$'\n'}Docker ${container_name}: ${container_pbkey:-không đọc được PBKEY/WALLET}"
+                uam_version+="${uam_version:+$'\n'}Docker ${container_name} | Image: ${container_image} | Version: ${container_version:-không đọc được version}"
             done <<< "$docker_ids"
             # Uptime is reported for each currently running container, including its name.
             docker_running=""
