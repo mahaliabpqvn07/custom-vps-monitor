@@ -104,7 +104,22 @@ send_heartbeat() {
         tmux_created="$(sudo -n tmux list-sessions -F '#{session_name} #{session_created}' 2>/dev/null | awk '$1 == "Utopia" {print $2; exit}')"
         if [[ "$tmux_created" =~ ^[0-9]+$ ]]; then
             elapsed=$(( $(date +%s) - tmux_created )); (( elapsed < 0 )) && elapsed=0
-            uam_uptime="$((elapsed/86400)) ngày - $(((elapsed%86400)/3600)) giờ"
+            days=$((elapsed / 86400))
+            hours=$(((elapsed % 86400) / 3600))
+            
+            if (( days == 1 )); then
+                day_unit="day"
+            else
+                day_unit="days"
+            fi
+            
+            if (( hours == 1 )); then
+                hour_unit="hour"
+            else
+                hour_unit="hours"
+            fi
+            
+            uam_uptime="${days} ${day_unit} - ${hours} ${hour_unit}"
         else
             uam_uptime="Tmux UAM: không đọc được thời điểm tạo session Utopia (cần quyền sudo tmux)"
         fi
