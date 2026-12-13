@@ -91,6 +91,14 @@ TOKEN="$(cat "$TOKEN_FILE")"
 send_heartbeat() {
     local host uptime load memory disk uam cpu_model cpu_cores cpu_usage ram_total ram_used os_name disk_total disk_used
     local uam_threads uam_pbkey uam_terminal uam_version uam_uptime uam_processed uam_logs tmux_uam docker_ids docker_count container container_name container_pbkey container_version tmux_pbkey tmux_version tmux_created elapsed docker_running docker_name docker_status tmux_block docker_block tmux_log
+    # Initialize UAM fields because this script uses set -u (nounset).
+    uam_threads=0
+    uam_pbkey=""
+    uam_terminal=""
+    uam_version=""
+    uam_uptime=""
+    uam_processed=""
+    uam_logs=""
     host="$(hostname 2>/dev/null || echo unknown)"
     uptime="$(cut -d' ' -f1 /proc/uptime 2>/dev/null | cut -d. -f1)"; uptime="${uptime:-0}"
     load="$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo unknown)"
