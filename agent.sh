@@ -135,9 +135,20 @@ send_heartbeat() {
                 if [[ -z "$container_pbkey" ]]; then
                     container_pbkey="$(docker exec "$container" printenv WALLET 2>/dev/null || true)"
                 fi
-                container_version="$(docker exec "$container" ./opt/uam/uam --version 2>&1 || true)"
+                # Ignore docker exec errors (for example, missing executable path).
+                # Try the relative path first, then the absolute path; only keep
+                # version output when the command exits successfully.
+                if container_version="$(docker exec "$container" ./opt/uam/uam --version 2>/dev/null)"; then
+                    :
+                else
+                    container_version=""
+                fi
                 if [[ -z "$container_version" ]]; then
-                    container_version="$(docker exec "$container" /opt/uam/uam --version 2>&1 || true)"
+                    if container_version="$(docker exec "$container" /opt/uam/uam --version 2>/dev/null)"; then
+                        :
+                    else
+                        container_version=""
+                    fi
                 fi
                 container_pbkey="$(printf '%s' "$container_pbkey" | tr '\r\n' '  ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
                 container_version="$(printf '%s' "$container_version" | tr '\r\n' '  ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
