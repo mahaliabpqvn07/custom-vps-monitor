@@ -153,7 +153,7 @@ send_heartbeat() {
         # Keep the Tmux screen capture separate from UAM logs. Docker UAM does not use this field.
         tmux_screenshot_file="/tmp/utopia-screenshot.txt"
 	sudo rm -rf $tmux_screenshot_file
-        sudo -n tmux resize-window -t Utopia -x 300 -y 100 2>/dev/null || true
+        sudo -n tmux resize-window -t Utopia -x 200 -y 60 2>/dev/null || true
         sudo -n tmux capture-pane -t Utopia -p > "$tmux_screenshot_file" 2>/dev/null || true
         uam_screenshot="$(cat "$tmux_screenshot_file" 2>/dev/null || true)"
         tmux_created="$(sudo -n tmux list-sessions -F '#{session_name} #{session_created}' 2>/dev/null | awk '$1 == "Utopia" {print $2; exit}')"
