@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Self-registering VPS monitor over HTTP; Python standard library only."""
 import base64, hashlib, hmac, ipaddress, json, os, re, secrets, sqlite3, time, urllib.parse, urllib.request, threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,6 +18,11 @@ ADMIN_USER = cfg["admin_user"]
 ADMIN_PASSWORD = cfg["admin_password"]
 ENROLLMENT_KEY = cfg["enrollment_key"]
 PAGE_SIZE = 50
+# Bounded request workers: avoid creating an unbounded thread per incoming connection.
+HTTP_WORKERS = max(16, int(cfg.get("http_workers", 64)))
+HTTP_MAX_PENDING = max(HTTP_WORKERS, int(cfg.get("http_max_pending", 2048)))
+HTTP_BACKLOG = max(HTTP_MAX_PENDING, int(cfg.get("http_backlog", 2048)))
+SQLITE_BUSY_TIMEOUT_MS = max(5000, int(cfg.get("sqlite_busy_timeout_ms", 30000)))
 LAST_BLOCK_API_URL = str(cfg.get("last_block_api_url", "http://157.230.45.47:22825/api/1.0")).strip()
 LAST_BLOCK_API_KEY = str(cfg.get("last_block_api_key", "")).strip()
 LAST_BLOCK_FILE = Path(cfg.get("last_block_file", str(ROOT / "lastBlock.txt")))
@@ -94,8 +100,13 @@ CONFIG_COLUMNS = {
 
 def token_hash(token): return hashlib.sha256(token.encode()).hexdigest()
 def db():
-    con = sqlite3.connect(DB_PATH, timeout=10)
+    con = sqlite3.connect(DB_PATH, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, cached_statements=256)
     con.row_factory = sqlite3.Row
+    con.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+    con.execute("PRAGMA foreign_keys=ON")
+    con.execute("PRAGMA synchronous=NORMAL")
+    # Per-connection cache: keep aggregate memory bounded across HTTP workers.
+    con.execute("PRAGMA cache_size=-2000")
     return con
 
 def init_db():
@@ -124,6 +135,14 @@ def init_db():
             country TEXT NOT NULL DEFAULT '', region TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '', checked_at INTEGER NOT NULL
         )""")
+        # WAL allows dashboard readers while heartbeat/register writes are committed.
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.execute("PRAGMA wal_autocheckpoint=1000")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_heartbeats_received_at ON heartbeats(received_at DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_heartbeats_ip ON heartbeats(ip)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_events_id_desc ON events(id DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_events_agent_id ON events(agent_id)")
 
 def iso(ts):
     if not ts: return "—"
@@ -137,7 +156,12 @@ def basic_ok(header):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "VPSMonitor/3.0"
-    def log_message(self, fmt, *args): print("%s - %s" % (self.client_address[0], fmt % args))
+    def log_message(self, fmt, *args):
+        # Per-heartbeat access logging creates avoidable CPU and disk I/O at scale.
+        if self.path.startswith(("/api/register", "/api/heartbeat")):
+            return
+        if os.environ.get("VPSMON_ACCESS_LOG", "0") == "1":
+            print("%s - %s" % (self.client_address[0], fmt % args), flush=False)
     def send_json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code); self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -222,9 +246,6 @@ class Handler(BaseHTTPRequestHandler):
         aid = self.headers.get("X-Agent-ID", ""); auth = self.headers.get("Authorization", "")
         token = auth[7:] if auth.startswith("Bearer ") else ""
         try:
-            with db() as con: agent = con.execute("SELECT token_hash FROM agents WHERE agent_id=?", (aid,)).fetchone()
-            if not agent or not hmac.compare_digest(agent["token_hash"], token_hash(token)):
-                self.send_json(401, {"error": "unknown agent or invalid token"}); return
             size = int(self.headers.get("Content-Length", "0"))
             if size < 0 or size > 262144: self.send_json(413, {"error": "payload too large"}); return
             from urllib.parse import parse_qs
@@ -239,6 +260,9 @@ class Handler(BaseHTTPRequestHandler):
             fields = ["hostname", "ip", "received_at", "uptime_seconds", "load1", "memory", "disk", "uam", "cpu_model", "cpu_cores", "cpu_usage", "ram_total", "ram_used", "os_name", "disk_total", "disk_used", "uam_threads", "uam_pbkey", "uam_terminal", "uam_version", "uam_uptime", "uam_processed", "uam_logs", "uam_screenshot", "network_interface", "network_inbound", "network_outbound"]
             values = [val("hostname"), self.client_address[0], now, integer("uptime"), val("load1"), val("memory"), val("disk"), val("uam", "unknown"), val("cpu_model"), integer("cpu_cores"), val("cpu_usage"), val("ram_total"), val("ram_used"), val("os_name"), val("disk_total"), val("disk_used"), integer("uam_threads"), val("uam_pbkey")[:4096], val("uam_terminal"), val("uam_version")[:2048], val("uam_uptime")[:4096], val("uam_processed")[:4096], val("uam_logs")[:80000], val("uam_screenshot")[:80000], val("network_interface"), val("network_inbound"), val("network_outbound")]
             with db() as con:
+                agent = con.execute("SELECT token_hash FROM agents WHERE agent_id=?", (aid,)).fetchone()
+                if not agent or not hmac.compare_digest(agent["token_hash"], token_hash(token)):
+                    self.send_json(401, {"error": "unknown agent or invalid token"}); return
                 old = con.execute("SELECT received_at FROM heartbeats WHERE agent_id=?", (aid,)).fetchone()
                 placeholders = ",".join("?" for _ in fields)
                 updates = ",".join(f"{f}=excluded.{f}" for f in fields if f != "agent_id")
@@ -250,7 +274,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/healthz": self.send_json(200, {"ok": True}); return
-        if path not in ("/", "/api/status", "/api/events", "/api/ip-info"):
+        if path not in ("/", "/api/status", "/api/events", "/api/ip-info", "/api/details"):
             self.send_json(404, {"error": "not found"}); return
         if not self.require_admin(): return
         if path == "/api/ip-info":
@@ -287,13 +311,23 @@ class Handler(BaseHTTPRequestHandler):
                 if cached:
                     self.send_json(200, {"ip": ip, "isp": cached["isp"] or "—", "org": cached["org"] or "—", "country": cached["country"] or "—", "region": cached["region"] or "—", "city": cached["city"] or "—", "note": "Không lấy được dữ liệu mới; đang hiển thị cache cũ. " + str(exc)}); return
                 self.send_json(502, {"error": "Không tra cứu được thông tin IP. Kiểm tra kết nối Internet của server hoặc thử lại sau. " + str(exc)}); return
+        if path == "/api/details":
+            params = urllib.parse.parse_qs(urlparse(self.path).query)
+            aid = (params.get("id") or [""])[0]
+            if not aid or len(aid) > 80:
+                self.send_json(400, {"error": "agent_id không hợp lệ"}); return
+            with db() as con:
+                row = con.execute("SELECT uam_logs,uam_screenshot FROM heartbeats WHERE agent_id=?", (aid,)).fetchone()
+            if not row:
+                self.send_json(404, {"error": "Không tìm thấy dữ liệu VPS"}); return
+            self.send_json(200, {"uam_logs": row["uam_logs"] or "", "uam_screenshot": row["uam_screenshot"] or ""}); return
         if path == "/api/status":
             now = int(time.time())
             with db() as con:
                 rows = con.execute("""SELECT a.agent_id,a.first_seen,h.hostname,h.ip,h.received_at,h.uptime_seconds,h.load1,h.memory,h.disk,h.uam,
                     h.cpu_model,h.cpu_cores,h.cpu_usage,h.ram_total,h.ram_used,h.os_name,h.disk_total,h.disk_used,
-                    h.uam_threads,h.uam_pbkey,h.uam_terminal,h.uam_version,h.uam_uptime,h.uam_processed,h.uam_logs,h.uam_screenshot,
-                    h.network_interface,h.network_inbound,h.network_outbound,COALESCE(g.isp,'') AS isp,COALESCE(g.org,'') AS org
+                    h.uam_threads,h.uam_pbkey,h.uam_terminal,h.uam_version,h.uam_uptime,h.uam_processed,
+                    h.network_interface,h.network_inbound,h.network_outbound,CASE WHEN COALESCE(h.uam_screenshot, '') <> '' THEN 1 ELSE 0 END AS has_uam_screenshot,COALESCE(g.isp,'') AS isp,COALESCE(g.org,'') AS org
                     FROM agents a LEFT JOIN heartbeats h ON a.agent_id=h.agent_id LEFT JOIN ip_geo_cache g ON g.ip=h.ip ORDER BY COALESCE(h.received_at,a.first_seen) DESC""").fetchall()
             last_block, last_block_error = _last_block_value, _last_block_error
             result = []
@@ -306,7 +340,7 @@ class Handler(BaseHTTPRequestHandler):
                     "cpu_model":r["cpu_model"] or "","cpu_cores":r["cpu_cores"],"cpu_usage":r["cpu_usage"] or "",
                     "ram_total":r["ram_total"] or "","ram_used":r["ram_used"] or "","os_name":r["os_name"] or "",
                     "disk_total":r["disk_total"] or "","disk_used":r["disk_used"] or "",
-                    "uam_threads":r["uam_threads"],"uam_pbkey":r["uam_pbkey"] or "","uam_terminal":r["uam_terminal"] or "","uam_version":r["uam_version"] or "","uam_uptime":r["uam_uptime"] or "","uam_processed":r["uam_processed"] or "","uam_logs":r["uam_logs"] or "","uam_screenshot":r["uam_screenshot"] or "","network_interface":r["network_interface"] or "","network_inbound":r["network_inbound"] or "","network_outbound":r["network_outbound"] or "","isp":r["isp"] or "","org":r["org"] or ""})
+                    "uam_threads":r["uam_threads"],"uam_pbkey":r["uam_pbkey"] or "","uam_terminal":r["uam_terminal"] or "","uam_version":r["uam_version"] or "","uam_uptime":r["uam_uptime"] or "","uam_processed":r["uam_processed"] or "","network_interface":r["network_interface"] or "","network_inbound":r["network_inbound"] or "","network_outbound":r["network_outbound"] or "","has_uam_screenshot":bool(r["has_uam_screenshot"]),"isp":r["isp"] or "","org":r["org"] or ""})
             self.send_json(200, {"total":len(result),"online":sum(x["status"]=="ONLINE" for x in result),
                 "offline":sum(x["status"]=="OFFLINE" for x in result),"last_block":last_block,"last_block_error":last_block_error,"servers":result}); return
         if path == "/api/events":
@@ -366,7 +400,7 @@ function populatePbkeyFilter(){const sel=document.getElementById('pbkeyFilter'),
 function renderUamSummary(){const online=allServers.filter(s=>s.status==='ONLINE');const total=online.reduce((sum,s)=>sum+Math.max(0,Number.parseInt(s.uam_threads,10)||0),0);let tmux=0,docker=0,activeBlocks=0,inactiveBlocks=0;for(const s of online){const threads=Math.max(0,Number.parseInt(s.uam_threads,10)||0);if(hasTmux(s))tmux+=1;if(hasDocker(s))docker+=Math.max(0,threads-(hasTmux(s)?1:0));if(hasTerminal(s)){for(const block of blockRows(s)){if(block.status==='inactive')inactiveBlocks++;else if(block.status==='active')activeBlocks++;}}}document.getElementById('onlineUamTotal').textContent=total;document.getElementById('uamActiveTotal').textContent=activeBlocks;document.getElementById('uamInactiveTotal').textContent=inactiveBlocks;document.getElementById('onlineTmuxTotal').textContent=tmux;document.getElementById('onlineDockerTotal').textContent=docker;const groups=new Map();for(const s of online){const raw=(s.isp||'').trim(),key=ispKey(raw)||'unknown',name=raw||'Chưa xác định ISP';if(!groups.has(key))groups.set(key,{name,count:0});groups.get(key).count+=Math.max(0,Number.parseInt(s.uam_threads,10)||0);if(name.length<groups.get(key).name.length&&raw)groups.get(key).name=name;}const cards=[...groups.values()].sort((a,b)=>a.name.localeCompare(b.name)).map(({name,count})=>`<div class="card" data-isp-uam-card="1">UAM Online · ${esc(name)}<div class="num">${count}</div><div class="muted">Total Threads</div></div>`).join('');document.querySelectorAll('[data-isp-uam-card]').forEach(el=>el.remove());document.getElementById('summaryCards').insertAdjacentHTML('beforeend',cards);}
 function queueIspLookups(){for(const s of allServers){if(s.ip&&!s.isp&&!ispLookupQueued.has(s.id)){ispLookupQueued.add(s.id);ispLookupQueue.push(s.id);}}if(!ispLookupRunning)processIspLookupQueue();}
 async function processIspLookupQueue(){if(ispLookupRunning)return;ispLookupRunning=true;while(ispLookupQueue.length){const id=ispLookupQueue.shift();try{const r=await fetch('/api/ip-info?id='+encodeURIComponent(id),{cache:'no-store'});if(r.ok){const d=await r.json(),s=allServers.find(x=>x.id===id);if(s){s.isp=(d.isp&&d.isp!=='—')?d.isp:'';s.org=d.org||'';populateIspFilter();render();}}}catch{}await new Promise(resolve=>setTimeout(resolve,1400));}ispLookupRunning=false;}
-function render(){renderUamSummary();document.getElementById('noTerminalCount').textContent=allServers.filter(s=>!hasTerminal(s)).length;document.getElementById('alertsCount').textContent=allServers.filter(isHighUsage).length;document.getElementById('missingBlockCount').textContent=allServers.filter(hasMissingBlock).length;let list=currentList(),pages=Math.max(1,Math.ceil(list.length/PAGE_SIZE));page=Math.min(page,pages);let start=(page-1)*PAGE_SIZE,shown=list.slice(start,start+PAGE_SIZE);document.getElementById('rows').innerHTML=shown.length?shown.map(s=>`<tr${(isHighUsage(s)||hasMissingBlock(s))?' style="background:#fff1f0"':''}><td>${s.status==='OFFLINE'?`<input type="checkbox" aria-label="Chọn VPS offline ${esc(s.ip)}" data-select="${esc(s.id)}" ${selectedIds.has(s.id)?'checked':''}>`:'—'}</td><td><button class="btn small ip-button" data-ip-info="${esc(s.id)}">${esc(s.ip||'—')}</button></td><td>${esc(s.isp||'Đang tra cứu…')}</td><td><span class="pill ${s.status==='ONLINE'?'':'offline'} ${s.status==='ONLINE'?'online':'offline'}">${esc(s.status)}</span>${isHighUsage(s)?' <span class="pill offline" title="CPU/RAM/Disk vượt 95%">Cảnh báo</span>':''}</td><td>${esc(s.last_seen)}</td><td>${s.status==='OFFLINE'?esc(offlineDur(s.seconds_ago)):'—'}</td><td>${esc(dur(s.uptime_seconds))}</td><td>${esc(s.uam_threads??'—')}</td><td>${esc(s.uam_terminal||'Không có Terminal')}</td><td>${processedCell(s)}</td><td>${missingCell(s)}</td><td>${esc(s.cpu_usage||'—')}</td><td>${esc(s.memory||'—')}</td><td>${esc(s.disk||'—')}</td><td><button class="btn small" data-uam-info="${esc(s.id)}">Xem thông tin UAM</button></td><td><button class="btn small" data-uam-logs="${esc(s.id)}">Xem logs</button></td><td><button class="btn small" data-uam-screenshot="${esc(s.id)}" ${s.uam_screenshot?'':'disabled'}>Xem screenshot</button></td><td><button class="btn small" data-config="${esc(s.id)}">Xem cấu hình</button></td><td>${s.status==='OFFLINE'?`<button class="btn danger small" data-delete="${esc(s.id)}">Xóa</button>`:'—'}</td></tr>`).join(''):`<tr><td colspan="19" class="empty">Không có VPS trong danh sách này.</td></tr>`;document.getElementById('pageInfo').textContent=`Trang ${page}/${pages} · ${list.length} VPS`;document.getElementById('prev').disabled=page<=1;document.getElementById('next').disabled=page>=pages;document.getElementById('bulkDelete').disabled=!allServers.some(s=>s.status==='OFFLINE'&&s.seconds_ago!==null&&s.seconds_ago>=86400);document.getElementById('bulkHint').textContent=`Xóa tất cả VPS offline từ 24 giờ trở lên, không phụ thuộc bộ lọc.`;document.getElementById('deleteSelected').textContent=`Xóa VPS offline đã chọn (${[...selectedIds].filter(id=>allServers.some(s=>s.id===id&&s.status==='OFFLINE')).length})`;document.getElementById('deleteSelected').disabled=![...selectedIds].some(id=>allServers.some(s=>s.id===id&&s.status==='OFFLINE'));const isp=document.getElementById('ispFilter').value;const ispOffline=allServers.filter(s=>s.status==='OFFLINE'&&(isp==='all'?false:isp==='unknown'?!s.isp:ispKey(s.isp)===isp));document.getElementById('deleteIspOffline').disabled=isp==='all'||ispOffline.length===0;document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));}
+function render(){renderUamSummary();document.getElementById('noTerminalCount').textContent=allServers.filter(s=>!hasTerminal(s)).length;document.getElementById('alertsCount').textContent=allServers.filter(isHighUsage).length;document.getElementById('missingBlockCount').textContent=allServers.filter(hasMissingBlock).length;let list=currentList(),pages=Math.max(1,Math.ceil(list.length/PAGE_SIZE));page=Math.min(page,pages);let start=(page-1)*PAGE_SIZE,shown=list.slice(start,start+PAGE_SIZE);document.getElementById('rows').innerHTML=shown.length?shown.map(s=>`<tr${(isHighUsage(s)||hasMissingBlock(s))?' style="background:#fff1f0"':''}><td>${s.status==='OFFLINE'?`<input type="checkbox" aria-label="Chọn VPS offline ${esc(s.ip)}" data-select="${esc(s.id)}" ${selectedIds.has(s.id)?'checked':''}>`:'—'}</td><td><button class="btn small ip-button" data-ip-info="${esc(s.id)}">${esc(s.ip||'—')}</button></td><td>${esc(s.isp||'Đang tra cứu…')}</td><td><span class="pill ${s.status==='ONLINE'?'':'offline'} ${s.status==='ONLINE'?'online':'offline'}">${esc(s.status)}</span>${isHighUsage(s)?' <span class="pill offline" title="CPU/RAM/Disk vượt 95%">Cảnh báo</span>':''}</td><td>${esc(s.last_seen)}</td><td>${s.status==='OFFLINE'?esc(offlineDur(s.seconds_ago)):'—'}</td><td>${esc(dur(s.uptime_seconds))}</td><td>${esc(s.uam_threads??'—')}</td><td>${esc(s.uam_terminal||'Không có Terminal')}</td><td>${processedCell(s)}</td><td>${missingCell(s)}</td><td>${esc(s.cpu_usage||'—')}</td><td>${esc(s.memory||'—')}</td><td>${esc(s.disk||'—')}</td><td><button class="btn small" data-uam-info="${esc(s.id)}">Xem thông tin UAM</button></td><td><button class="btn small" data-uam-logs="${esc(s.id)}">Xem logs</button></td><td><button class="btn small" data-uam-screenshot="${esc(s.id)}" ${s.has_uam_screenshot?'':'disabled'}>Xem screenshot</button></td><td><button class="btn small" data-config="${esc(s.id)}">Xem cấu hình</button></td><td>${s.status==='OFFLINE'?`<button class="btn danger small" data-delete="${esc(s.id)}">Xóa</button>`:'—'}</td></tr>`).join(''):`<tr><td colspan="19" class="empty">Không có VPS trong danh sách này.</td></tr>`;document.getElementById('pageInfo').textContent=`Trang ${page}/${pages} · ${list.length} VPS`;document.getElementById('prev').disabled=page<=1;document.getElementById('next').disabled=page>=pages;document.getElementById('bulkDelete').disabled=!allServers.some(s=>s.status==='OFFLINE'&&s.seconds_ago!==null&&s.seconds_ago>=86400);document.getElementById('bulkHint').textContent=`Xóa tất cả VPS offline từ 24 giờ trở lên, không phụ thuộc bộ lọc.`;document.getElementById('deleteSelected').textContent=`Xóa VPS offline đã chọn (${[...selectedIds].filter(id=>allServers.some(s=>s.id===id&&s.status==='OFFLINE')).length})`;document.getElementById('deleteSelected').disabled=![...selectedIds].some(id=>allServers.some(s=>s.id===id&&s.status==='OFFLINE'));const isp=document.getElementById('ispFilter').value;const ispOffline=allServers.filter(s=>s.status==='OFFLINE'&&(isp==='all'?false:isp==='unknown'?!s.isp:ispKey(s.isp)===isp));document.getElementById('deleteIspOffline').disabled=isp==='all'||ispOffline.length===0;document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));}
 function formatTmuxUptime(value){return String(value||'').replace(/ngày|ngay/gi,'day').replace(/giờ|gio/gi,'hour');}
 function uptimeForLine(s,line){const uptime=String(s.uam_uptime||'').split('\n').map(x=>x.trim()).filter(Boolean);if(/^Tmux UAM\s*-/.test(line)){const t=uptime.find(x=>!/^Docker\s+/i.test(x));return t||'—';}const m=line.match(/^(.+?)\s+-\s+/);if(m){const name=m[1].trim();const d=uptime.find(x=>{const q=x.match(/^Docker\s+([^:]+):\s*(.*)$/i);return q&&q[1].trim()===name;});if(d){const q=d.match(/^Docker\s+[^:]+:\s*(.*)$/i);return q?q[1].trim():'—';}}return '—';}
 function pbkeyForLine(s,line){const values=String(s.uam_pbkey||'').split('\n').map(x=>x.trim()).filter(Boolean);if(/^Tmux UAM\s*-/.test(line)){const row=values.find(x=>/^Tmux UAM\s*:/i.test(x));return row?row.replace(/^Tmux UAM\s*:\s*/i,'').trim():'—';}const m=line.match(/^(.+?)\s+-\s+/);if(m){const name=m[1].trim();const row=values.find(x=>{const q=x.match(/^Docker\s+([^:]+):\s*(.*)$/i);return q&&q[1].trim()===name;});if(row){const q=row.match(/^Docker\s+[^:]+:\s*(.*)$/i);return q?q[1].trim():'—';}}return '—';}
@@ -376,8 +410,8 @@ function parsePct(x){let m=String(x??'').match(/[\d.]+/);return m?Math.max(0,Mat
 function metric(label,value,pct){let p=pct===null?null:Math.max(0,Math.min(100,pct)),cls=p>=90?'high':p>=75?'warn':'';return `<div class="metric"><div class="metric-label">${esc(label)}</div><div class="metric-value">${esc(value||'Chưa có dữ liệu')}</div>${p===null?'':`<div class="bar ${cls}"><span style="width:${p}%"></span></div><div class="metric-label">Sử dụng ${p}%</div>`}</div>`;}
 function showConfig(id){let s=allServers.find(x=>x.id===id);if(!s)return;document.getElementById('modalTitle').textContent='Cấu hình VPS';document.getElementById('modalSubtitle').textContent=s.id+' · '+(s.hostname||'')+' · '+(s.ip||'IP chưa rõ');let cpu=parsePct(s.cpu_usage),ram=parsePct(s.memory),disk=parsePct(s.disk);document.getElementById('configGrid').innerHTML=metric('CPU',`${s.cpu_model||'Chưa rõ CPU'} · ${s.cpu_cores??'—'} vCPU`,cpu)+metric('RAM',`${s.ram_used||'—'} / ${s.ram_total||'—'} (${s.memory||'—'})`,ram)+metric('Disk phân vùng /',`${s.disk_used||'—'} / ${s.disk_total||'—'} (${s.disk||'—'})`,disk)+metric('Hệ điều hành',s.os_name||'Chưa có dữ liệu',null)+metric('Load trung bình 1 phút',s.load1||'—',null)+metric('Uptime',dur(s.uptime_seconds),null);document.getElementById('modalNote').textContent='Thông số được agent gửi định kỳ. Mức CPU là mẫu đo gần nhất; RAM và disk là mức sử dụng tại thời điểm heartbeat.';document.getElementById('modalBack').classList.add('show');}
 function showUamInfo(id){let s=allServers.find(x=>x.id===id);if(!s)return;document.getElementById('modalTitle').textContent='Thông tin UAM';document.getElementById('modalSubtitle').textContent=(s.ip||'IP chưa rõ')+' · '+s.status;document.getElementById('configGrid').innerHTML=metric('Total Threads',s.uam_threads??'Chưa có dữ liệu',null)+metric('PBKey',s.uam_pbkey||'Chưa có dữ liệu',null)+metric('Terminal',s.uam_terminal||'Không phát hiện UAM',null)+metric('Version',s.uam_version||'Chưa có dữ liệu',null)+metric('Uptime',(s.uam_uptime?String(s.uam_uptime).split('\n').map(x=>/^Docker\s+/i.test(x)?x:formatTmuxUptime(x)).join('\n'):'Chưa có dữ liệu'),null)+metric('Network interface',s.network_interface||'Chưa có dữ liệu',null)+metric('Inbound (RX)',s.network_inbound||'Chưa có dữ liệu',null)+metric('Outbound (TX)',s.network_outbound||'Chưa có dữ liệu',null);document.getElementById('modalNote').textContent='PBKey, Version và Uptime Docker được tách theo tên container; Uptime Tmux tính từ thời điểm tạo session Utopia. Tốc độ mạng là mẫu đo gần nhất do Agent gửi lên.';document.getElementById('modalBack').classList.add('show');}
-function showUamLogs(id){const s=allServers.find(x=>x.id===id);if(!s)return;document.getElementById('modalTitle').textContent='UAM logs (100 dòng gần nhất)';document.getElementById('modalSubtitle').textContent=(s.ip||'IP chưa rõ')+' · '+(s.uam_terminal||'Không phát hiện UAM');document.getElementById('configGrid').innerHTML=`<div class="metric" style="grid-column:1/-1"><div class="metric-label">Logs theo Terminal / container</div><pre class="log-pre">${esc(s.uam_logs||'Không có log UAM hoặc agent chưa gửi dữ liệu.')}</pre></div>`;document.getElementById('modalNote').textContent='Logs được lấy mỗi heartbeat từ tail -n 100 cho Tmux và docker logs --tail 100 cho từng container đang chạy. Nội dung có thể bị giới hạn kích thước truyền.';document.getElementById('modalBack').classList.add('show');}
-function showUamScreenshot(id){const s=allServers.find(x=>x.id===id);if(!s)return;document.getElementById('modalBack').classList.add('screenshot-mode');document.getElementById('modalTitle').textContent='UAM screenshot';document.getElementById('modalSubtitle').textContent=(s.ip||'IP chưa rõ')+' · '+(s.uam_terminal||'Không phát hiện Tmux UAM');document.getElementById('configGrid').innerHTML=`<div class=\"metric\" style=\"grid-column:1/-1\"><div class=\"metric-label\">Nội dung màn hình Tmux</div><pre class=\"log-pre\">${esc(s.uam_screenshot||'Chưa có screenshot. Agent sẽ gửi khi phát hiện session Tmux Utopia.')}</pre></div>`;document.getElementById('modalNote').textContent='Screenshot là nội dung terminal được capture-pane, cập nhật theo mỗi heartbeat. Kích thước cửa sổ được yêu cầu là 200 × 60.';document.getElementById('modalBack').classList.add('show');}
+async function showUamLogs(id){const s=allServers.find(x=>x.id===id);if(!s)return;document.getElementById('modalTitle').textContent='UAM logs (100 dòng gần nhất)';document.getElementById('modalSubtitle').textContent=(s.ip||'IP chưa rõ')+' · '+(s.uam_terminal||'Không phát hiện UAM');document.getElementById('configGrid').innerHTML='<div class="metric">Đang tải UAM logs…</div>';document.getElementById('modalNote').textContent='Chỉ tải logs khi mở cửa sổ này.';document.getElementById('modalBack').classList.add('show');try{const r=await fetch('/api/details?id='+encodeURIComponent(id),{cache:'no-store'});const d=await r.json();if(!r.ok)throw Error(d.error||('HTTP '+r.status));document.getElementById('configGrid').innerHTML=`<div class="metric" style="grid-column:1/-1"><div class="metric-label">Logs theo Terminal / container</div><pre class="log-pre">${esc(d.uam_logs||'Không có log UAM hoặc agent chưa gửi dữ liệu.')}</pre></div>`;}catch(e){document.getElementById('configGrid').innerHTML=`<div class="metric">Không tải được logs: ${esc(e.message)}</div>`;}document.getElementById('modalNote').textContent='Logs được lấy mỗi heartbeat từ tail -n 100 cho Tmux và docker logs --tail 100 cho từng container đang chạy.';}
+async function showUamScreenshot(id){const s=allServers.find(x=>x.id===id);if(!s)return;document.getElementById('modalBack').classList.add('screenshot-mode');document.getElementById('modalTitle').textContent='UAM screenshot';document.getElementById('modalSubtitle').textContent=(s.ip||'IP chưa rõ')+' · '+(s.uam_terminal||'Không phát hiện Tmux UAM');document.getElementById('configGrid').innerHTML='<div class=\"metric\">Đang tải screenshot…</div>';document.getElementById('modalNote').textContent='Chỉ tải screenshot khi mở cửa sổ này.';document.getElementById('modalBack').classList.add('show');try{const r=await fetch('/api/details?id='+encodeURIComponent(id),{cache:'no-store'});const d=await r.json();if(!r.ok)throw Error(d.error||('HTTP '+r.status));document.getElementById('configGrid').innerHTML=`<div class=\"metric\" style=\"grid-column:1/-1\"><div class=\"metric-label\">Nội dung màn hình Tmux</div><pre class=\"log-pre\">${esc(d.uam_screenshot||'Chưa có screenshot. Agent sẽ gửi khi phát hiện session Tmux Utopia.')}</pre></div>`;}catch(e){document.getElementById('configGrid').innerHTML=`<div class=\"metric\">Không tải được screenshot: ${esc(e.message)}</div>`;}document.getElementById('modalNote').textContent='Screenshot là nội dung terminal được capture-pane; kích thước cửa sổ được yêu cầu là 200 × 60.';}
 function showMissing(id){const s=allServers.find(x=>x.id===id);if(!s)return;document.getElementById('modalTitle').textContent='Missing Block';document.getElementById('modalSubtitle').textContent=(s.ip||'IP chưa rõ')+' · Last Block '+(window.currentLastBlock??'—');const rows=blockRows(s);document.getElementById('configGrid').innerHTML=`<div class="metric" style="grid-column:1/-1"><div class="metric-value" style="white-space:pre-line">${esc(rows.map(r=>r.label+' - Missing Block: '+(r.missing===null?'—':r.missing)).join('\n'))}</div></div>`;document.getElementById('modalNote').textContent='Missing Block = Last Block - Processed block. Chỉ hiển thị chênh lệch từ 0 trở lên; giá trị từ 10 trở lên được đánh dấu cảnh báo.';document.getElementById('modalBack').classList.add('show');}
 function showProcessed(id){const s=allServers.find(x=>x.id===id);if(!s)return;document.getElementById('modalTitle').textContent='Processed block UAM';document.getElementById('modalSubtitle').textContent=(s.ip||'IP chưa rõ')+' · '+(s.uam_terminal||'Không phát hiện UAM');document.getElementById('configGrid').innerHTML=`<div class="metric" style="grid-column:1/-1"><div class="metric-value" style="white-space:pre-line">${processedLines(s).map(line=>/(?:^|\s-\s)Inactive(?:\s|$)/i.test(line)?'<span class=\"inactive-label\">'+esc(line)+'</span>':esc(line)).join('<br>')||'Không có dữ liệu Processed block.'}</div></div>`;document.getElementById('modalNote').textContent='Giá trị cuối cùng của Processed block được tìm trong 500 dòng log gần nhất của từng Terminal/container.';document.getElementById('modalBack').classList.add('show');}
 async function showIpInfo(id){let s=allServers.find(x=>x.id===id);if(!s)return;document.getElementById('modalTitle').textContent='Thông tin IP';document.getElementById('modalSubtitle').textContent=s.id+' · '+(s.ip||'IP chưa rõ');document.getElementById('configGrid').innerHTML='<div class="metric">Đang tra cứu thông tin IP…</div>';document.getElementById('modalNote').textContent='Đang lấy thông tin ISP, tổ chức và vị trí địa lý.';document.getElementById('modalBack').classList.add('show');try{let r=await fetch('/api/ip-info?id='+encodeURIComponent(id),{cache:'no-store'});let d=await r.json();if(!r.ok)throw Error(d.error||('HTTP '+r.status));document.getElementById('configGrid').innerHTML=metric('IP',d.ip,null)+metric('ISP',d.isp,null)+metric('Organization (Org)',d.org,null)+metric('Country',d.country,null)+metric('Region',d.region,null)+metric('City',d.city,null);document.getElementById('modalNote').textContent=d.note||'Thông tin vị trí IP chỉ mang tính gần đúng.';}catch(e){document.getElementById('configGrid').innerHTML=metric('Không thể tra cứu',e.message,null);document.getElementById('modalNote').textContent='Hãy kiểm tra kết nối Internet của VPS trung tâm rồi thử lại.';}}
@@ -393,11 +427,46 @@ document.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()
         self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff"); self.end_headers(); self.wfile.write(body)
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """Threaded HTTP server with a bounded worker pool and bounded accepted queue."""
+    daemon_threads = True
+    request_queue_size = HTTP_BACKLOG
+
+    def __init__(self, server_address, RequestHandlerClass):
+        super().__init__(server_address, RequestHandlerClass)
+        self._executor = ThreadPoolExecutor(max_workers=HTTP_WORKERS, thread_name_prefix="vpsmon-http")
+        self._slots = threading.BoundedSemaphore(HTTP_MAX_PENDING)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 2\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            self._executor.submit(self._run_request, request, client_address)
+        except Exception:
+            self._slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def _run_request(self, request, client_address):
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def server_close(self):
+        super().server_close()
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
 def main():
     init_db()
     threading.Thread(target=last_block_worker, name="last-block-poller", daemon=True).start()
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"VPS Monitor listening on http://{HOST}:{PORT}")
+    server = BoundedThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"VPS Monitor listening on http://{HOST}:{PORT} (workers={HTTP_WORKERS}, max_pending={HTTP_MAX_PENDING})")
     print("WARNING: HTTP is unencrypted. Restrict access with firewall/VPN; do not use on an untrusted public network.")
     server.serve_forever()
 if __name__ == "__main__": main()
