@@ -94,6 +94,8 @@ CONFIG_COLUMNS = {
     "uam_processed": "TEXT NOT NULL DEFAULT ''", "uam_logs": "TEXT NOT NULL DEFAULT ''",
     "uam_screenshot": "TEXT NOT NULL DEFAULT ''",
     "uam_mining_status": "TEXT NOT NULL DEFAULT ''",
+    "uam_screenshot_processed": "INTEGER NOT NULL DEFAULT 0",
+    "uam_logs_has_processed": "INTEGER NOT NULL DEFAULT 0",
     "uam_traffic_zero_since": "INTEGER",
     "uam_traffic_zero_fields": "TEXT NOT NULL DEFAULT ''",
     "network_interface": "TEXT NOT NULL DEFAULT ''",
@@ -121,6 +123,18 @@ def parse_uam_traffic_zero(screenshot):
                     zero.append(label)
                 break
     return bool(found), zero
+
+def screenshot_has_processed(screenshot):
+    """True only when the screenshot contains a positive numeric Processed block value."""
+    for line in (screenshot or "").splitlines():
+        match = re.search(r"\bProcessed\s+block\s*[:#]?\s*([\d,]+)\b", line, re.I)
+        if match:
+            try:
+                if int(match.group(1).replace(",", "")) > 0:
+                    return True
+            except ValueError:
+                pass
+    return False
 
 def parse_uam_mining_status(screenshot):
     """Extract the Mining status displayed in the UAM terminal screenshot."""
@@ -306,8 +320,10 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute(f"INSERT INTO heartbeats(agent_id,{','.join(fields)}) VALUES(?,{placeholders}) ON CONFLICT(agent_id) DO UPDATE SET {updates}", [aid]+values)
                 screenshot = val("uam_screenshot")
                 mining_status = parse_uam_mining_status(screenshot)
-                if mining_status:
-                    con.execute("UPDATE heartbeats SET uam_mining_status=? WHERE agent_id=?", (mining_status, aid))
+                # Mining is meaningful only when a fresh screenshot is supplied; clear stale state otherwise.
+                con.execute("UPDATE heartbeats SET uam_mining_status=?,uam_screenshot_processed=?,uam_logs_has_processed=? WHERE agent_id=?",
+                            (mining_status, 1 if screenshot_has_processed(screenshot) else 0,
+                             1 if re.search(r"\bProcessed\s+block\b", val("uam_logs"), re.I) else 0, aid))
                 metrics_found, zero_fields = parse_uam_traffic_zero(screenshot)
                 if metrics_found:
                     if zero_fields:
@@ -374,7 +390,7 @@ class Handler(BaseHTTPRequestHandler):
             with db() as con:
                 rows = con.execute("""SELECT a.agent_id,a.first_seen,h.hostname,h.ip,h.received_at,h.uptime_seconds,h.load1,h.memory,h.disk,h.uam,
                     h.cpu_model,h.cpu_cores,h.cpu_usage,h.ram_total,h.ram_used,h.os_name,h.disk_total,h.disk_used,
-                    h.uam_threads,h.uam_pbkey,h.uam_terminal,h.uam_version,h.uam_uptime,h.uam_processed,h.uam_mining_status,
+                    h.uam_threads,h.uam_pbkey,h.uam_terminal,h.uam_version,h.uam_uptime,h.uam_processed,h.uam_mining_status,h.uam_screenshot_processed,h.uam_logs_has_processed,
                     h.network_interface,h.network_inbound,h.network_outbound,h.uam_traffic_zero_since,h.uam_traffic_zero_fields,CASE WHEN COALESCE(h.uam_screenshot, '') <> '' THEN 1 ELSE 0 END AS has_uam_screenshot,COALESCE(g.isp,'') AS isp,COALESCE(g.org,'') AS org
                     FROM agents a LEFT JOIN heartbeats h ON a.agent_id=h.agent_id LEFT JOIN ip_geo_cache g ON g.ip=h.ip ORDER BY COALESCE(h.received_at,a.first_seen) DESC""").fetchall()
             last_block, last_block_error = _last_block_value, _last_block_error
@@ -388,7 +404,7 @@ class Handler(BaseHTTPRequestHandler):
                     "cpu_model":r["cpu_model"] or "","cpu_cores":r["cpu_cores"],"cpu_usage":r["cpu_usage"] or "",
                     "ram_total":r["ram_total"] or "","ram_used":r["ram_used"] or "","os_name":r["os_name"] or "",
                     "disk_total":r["disk_total"] or "","disk_used":r["disk_used"] or "",
-                    "uam_threads":r["uam_threads"],"uam_pbkey":r["uam_pbkey"] or "","uam_terminal":r["uam_terminal"] or "","uam_version":r["uam_version"] or "","uam_uptime":r["uam_uptime"] or "","uam_processed":r["uam_processed"] or "","uam_mining_status":r["uam_mining_status"] or "","network_interface":r["network_interface"] or "","network_inbound":r["network_inbound"] or "","network_outbound":r["network_outbound"] or "","has_uam_screenshot":bool(r["has_uam_screenshot"]),"uam_traffic_zero_since":r["uam_traffic_zero_since"],"uam_traffic_zero_fields":r["uam_traffic_zero_fields"] or "","uam_traffic_blocked":bool(r["uam_traffic_zero_since"] and now-r["uam_traffic_zero_since"]>=TRAFFIC_ZERO_ALERT_SECONDS),"uam_traffic_zero_minutes":max(0,(now-r["uam_traffic_zero_since"])//60) if r["uam_traffic_zero_since"] else 0,"isp":r["isp"] or "","org":r["org"] or ""})
+                    "uam_threads":r["uam_threads"],"uam_pbkey":r["uam_pbkey"] or "","uam_terminal":r["uam_terminal"] or "","uam_version":r["uam_version"] or "","uam_uptime":r["uam_uptime"] or "","uam_processed":r["uam_processed"] or "","uam_mining_status":r["uam_mining_status"] or "","uam_screenshot_processed":bool(r["uam_screenshot_processed"]),"uam_logs_has_processed":bool(r["uam_logs_has_processed"]),"network_interface":r["network_interface"] or "","network_inbound":r["network_inbound"] or "","network_outbound":r["network_outbound"] or "","has_uam_screenshot":bool(r["has_uam_screenshot"]),"uam_traffic_zero_since":r["uam_traffic_zero_since"],"uam_traffic_zero_fields":r["uam_traffic_zero_fields"] or "","uam_traffic_blocked":bool(r["uam_traffic_zero_since"] and now-r["uam_traffic_zero_since"]>=TRAFFIC_ZERO_ALERT_SECONDS),"uam_traffic_zero_minutes":max(0,(now-r["uam_traffic_zero_since"])//60) if r["uam_traffic_zero_since"] else 0,"isp":r["isp"] or "","org":r["org"] or ""})
             self.send_json(200, {"total":len(result),"online":sum(x["status"]=="ONLINE" for x in result),
                 "offline":sum(x["status"]=="OFFLINE" for x in result),"last_block":last_block,"last_block_error":last_block_error,"servers":result}); return
         if path == "/api/events":
@@ -438,7 +454,10 @@ function uptimeSecondsForLine(s,line){
  let total=0,found=false;for(const unit of units){let m;while((m=unit.re.exec(text))!==null){total+=Number(m[1])*unit.f;found=true;}}
  return found&&Number.isFinite(total)?Math.floor(total):null;
 }
-function blockRows(s){const last=Number.parseInt(window.currentLastBlock,10);if(!hasTerminal(s))return [{label:'Không phát hiện',missing:null,status:'none'}];let raw=String(s.uam_processed||'').split('\n').map(x=>x.trim()).filter(Boolean);if(!raw.length||raw.every(x=>/^Không có Processed block UAM$/i.test(x))){raw=[];if(hasTmux(s))raw.push('Tmux UAM - Inactive');if(hasDocker(s)){const names=[...String(s.uam_uptime||'').split('\n'),...String(s.uam_pbkey||'').split('\n')].map(x=>{const m=x.match(/^Docker\s+([^:]+):/i);return m?m[1]:''}).filter(Boolean);for(const name of [...new Set(names)])raw.push(name+' - Inactive');if(!names.length)raw.push('Docker UAM - Inactive');}}return raw.map(line=>{const m=line.match(/(?:^|\s-\s)(\d+)\s*$/),label=line.split(/\s+-\s+/)[0];if(!m)return {label,missing:null,status:'pending'};const block=Number.parseInt(m[1],10),difference=Number.isFinite(last)?last-block:null,uptime=uptimeSecondsForLine(s,line),miningInactive=/^inactive$/i.test(String(s.uam_mining_status||'').trim());let status='pending';if(uptime!==null&&uptime>86400){if(miningInactive&&block>0)status='frozen';else status='active';}return {label,missing:difference!==null&&difference>=0?difference:null,block,status};});}
+function uamHasScreenshot(s){return !!s.has_uam_screenshot;}
+function uamHasProcessed(s){return uamHasScreenshot(s)?(!!s.uam_screenshot_processed||!!s.uam_logs_has_processed):!!s.uam_logs_has_processed;}
+function uamIsFrozen(s){return uamHasScreenshot(s)&&/^inactive$/i.test(String(s.uam_mining_status||'').trim())&&uamHasProcessed(s);}
+function blockRows(s){const last=Number.parseInt(window.currentLastBlock,10);if(!hasTerminal(s))return [{label:'Không phát hiện',missing:null,status:'none'}];let raw=String(s.uam_processed||'').split('\n').map(x=>x.trim()).filter(Boolean);if(!raw.length||raw.every(x=>/^Không có Processed block UAM$/i.test(x))){raw=[];if(hasTmux(s))raw.push('Tmux UAM - Inactive');if(hasDocker(s)){const names=[...String(s.uam_uptime||'').split('\n'),...String(s.uam_pbkey||'').split('\n')].map(x=>{const m=x.match(/^Docker\s+([^:]+):/i);return m?m[1]:''}).filter(Boolean);for(const name of [...new Set(names)])raw.push(name+' - Inactive');if(!names.length)raw.push('Docker UAM - Inactive');}}return raw.map(line=>{const m=line.match(/(?:^|\s-\s)(\d+)\s*$/),label=line.split(/\s+-\s+/)[0],block=m?Number.parseInt(m[1],10):null,difference=block!==null&&Number.isFinite(last)?last-block:null,uptime=uptimeSecondsForLine(s,line);let status='pending';if(uptime!==null&&uptime>=86400&&uamHasProcessed(s)){status=uamIsFrozen(s)?'frozen':'active';}return {label,missing:difference!==null&&difference>=0?difference:null,block,status};});}
 function hasInactiveBlock(s){return hasTerminal(s)&&blockRows(s).some(x=>x.status==='pending'||x.status==='frozen');}
 function hasFrozenBlock(s){return hasTerminal(s)&&blockRows(s).some(x=>x.status==='frozen');}
 function hasMissingBlock(s){return blockRows(s).some(x=>x.missing!==null&&x.missing>=10);}
@@ -455,7 +474,7 @@ function render(){renderUamSummary();document.getElementById('uamSortIndicator')
 function formatTmuxUptime(value){return String(value||'').replace(/ngày|ngay/gi,'day').replace(/giờ|gio/gi,'hour');}
 function uptimeForLine(s,line){const uptime=String(s.uam_uptime||'').split('\n').map(x=>x.trim()).filter(Boolean);if(/^Tmux UAM\s*-/.test(line)){const t=uptime.find(x=>!/^Docker\s+/i.test(x));return t||'—';}const m=line.match(/^(.+?)\s+-\s+/);if(m){const name=m[1].trim();const d=uptime.find(x=>{const q=x.match(/^Docker\s+([^:]+):\s*(.*)$/i);return q&&q[1].trim()===name;});if(d){const q=d.match(/^Docker\s+[^:]+:\s*(.*)$/i);return q?q[1].trim():'—';}}return '—';}
 function pbkeyForLine(s,line){const values=String(s.uam_pbkey||'').split('\n').map(x=>x.trim()).filter(Boolean);if(/^Tmux UAM\s*-/.test(line)){const row=values.find(x=>/^Tmux UAM\s*:/i.test(x));return row?row.replace(/^Tmux UAM\s*:\s*/i,'').trim():'—';}const m=line.match(/^(.+?)\s+-\s+/);if(m){const name=m[1].trim();const row=values.find(x=>{const q=x.match(/^Docker\s+([^:]+):\s*(.*)$/i);return q&&q[1].trim()===name;});if(row){const q=row.match(/^Docker\s+[^:]+:\s*(.*)$/i);return q?q[1].trim():'—';}}return '—';}
-function processedLines(s){if(!hasTerminal(s))return ['Không phát hiện'];const raw=String(s.uam_processed||'').split('\n').map(x=>x.trim()).filter(Boolean);let lines=raw;if(!lines.length||lines.every(x=>/^Không có Processed block UAM$/i.test(x))){lines=[];if(hasTmux(s))lines.push('Tmux UAM - Inactive');if(hasDocker(s)){const names=[...String(s.uam_uptime||'').split('\n'),...String(s.uam_pbkey||'').split('\n')].map(x=>{const m=x.match(/^Docker\s+([^:]+):/i);return m?m[1]:''}).filter(Boolean);for(const name of [...new Set(names)])lines.push(name+' - Inactive');if(!names.length)lines.push('Docker UAM - Inactive');}}return lines.map(line=>{const m=line.match(/(?:^|\s-\s)(\d+)\s*$/);const uptime=uptimeForLine(s,line),seconds=uptimeSecondsForLine(s,line),block=m?Number.parseInt(m[1],10):0,miningInactive=/^inactive$/i.test(String(s.uam_mining_status||'').trim());let state='pending';if(m&&seconds!==null&&seconds>86400){if(miningInactive&&block>0)state='frozen';else state='active';}const statusText=state==='frozen'?'Inactive (Frozen)':state==='pending'?'Inactive (Pending)':m[1];if(/^Tmux UAM\s*-/.test(line)){const shownUptime=formatTmuxUptime(uptime).replace(/\s+-\s+/g,', ');const pbkey=pbkeyForLine(s,line);return `Tmux UAM - ${statusText} - ${shownUptime} - ${pbkey}`;}const parts=line.split(/\s+-\s+/);const name=parts[0]||'Không rõ container';const pbkey=pbkeyForLine(s,line);return `Docker ${name} - ${statusText} - ${uptime} - ${pbkey}`;});}
+function processedLines(s){if(!hasTerminal(s))return ['Không phát hiện'];const raw=String(s.uam_processed||'').split('\n').map(x=>x.trim()).filter(Boolean);let lines=raw;if(!lines.length||lines.every(x=>/^Không có Processed block UAM$/i.test(x))){lines=[];if(hasTmux(s))lines.push('Tmux UAM - Inactive');if(hasDocker(s)){const names=[...String(s.uam_uptime||'').split('\n'),...String(s.uam_pbkey||'').split('\n')].map(x=>{const m=x.match(/^Docker\s+([^:]+):/i);return m?m[1]:''}).filter(Boolean);for(const name of [...new Set(names)])lines.push(name+' - Inactive');if(!names.length)lines.push('Docker UAM - Inactive');}}return lines.map(line=>{const m=line.match(/(?:^|\s-\s)(\d+)\s*$/);const uptime=uptimeForLine(s,line),seconds=uptimeSecondsForLine(s,line);let state='pending';if(seconds!==null&&seconds>=86400&&uamHasProcessed(s)){state=uamIsFrozen(s)?'frozen':'active';}const statusText=state==='frozen'?'Inactive (Frozen)':state==='pending'?'Inactive (Pending)':(m?m[1]:'Active');if(/^Tmux UAM\s*-/.test(line)){const shownUptime=formatTmuxUptime(uptime).replace(/\s+-\s+/g,', ');const pbkey=pbkeyForLine(s,line);return `Tmux UAM - ${statusText} - ${shownUptime} - ${pbkey}`;}const parts=line.split(/\s+-\s+/);const name=parts[0]||'Không rõ container';const pbkey=pbkeyForLine(s,line);return `Docker ${name} - ${statusText} - ${uptime} - ${pbkey}`;});}
 function processedCell(s){const lines=processedLines(s);if(lines.length>5)return `<button class="btn small" data-processed="${esc(s.id)}">Xem ${lines.length} mục</button>`;return lines.map(line=>{const inactive=/(?:^|\s-\s)Inactive(?:\s|$)/i.test(line);return `<span style="display:block;white-space:pre-line;${inactive?'color:#b42318;font-weight:800':''}">${esc(line)}</span>`;}).join('');}
 function parsePct(x){let m=String(x??'').match(/[\d.]+/);return m?Math.max(0,Math.min(100,Number(m[0]))):null;}
 function metric(label,value,pct){let p=pct===null?null:Math.max(0,Math.min(100,pct)),cls=p>=90?'high':p>=75?'warn':'';return `<div class="metric"><div class="metric-label">${esc(label)}</div><div class="metric-value">${esc(value||'Chưa có dữ liệu')}</div>${p===null?'':`<div class="bar ${cls}"><span style="width:${p}%"></span></div><div class="metric-label">Sử dụng ${p}%</div>`}</div>`;}
