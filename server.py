@@ -103,26 +103,113 @@ CONFIG_COLUMNS = {
     "network_outbound": "TEXT NOT NULL DEFAULT ''"
 }
 
-TRAFFIC_ZERO_LABELS = (
-    ("Packets / Bytes received", re.compile(r"^\s*Packets\s*/\s*Bytes\s+received\s+(\d+)\s*/\s*(\d+)\s*$", re.I)),
-    ("Packets / Bytes sent", re.compile(r"^\s*Packets\s*/\s*Bytes\s+sent\s+(\d+)\s*/\s*(\d+)\s*$", re.I)),
+TRAFFIC_SCREENSHOT_LABELS = (
+    ("Packets received", re.compile(r"^\s*Packets\s*/\s*Bytes\s+received\s+(\d+)\s*/\s*(\d+)\s*$", re.I)),
+    ("Packets sent", re.compile(r"^\s*Packets\s*/\s*Bytes\s+sent\s+(\d+)\s*/\s*(\d+)\s*$", re.I)),
     ("Rx rate / Tx rate", re.compile(r"^\s*Rx\s+rate\s*/\s*Tx\s+rate\s+(\d+)\s*/\s*(\d+)\s*$", re.I)),
 )
-TRAFFIC_ZERO_ALERT_SECONDS = 60 * 60
+TRAFFIC_ALERT_THRESHOLD = 1000
+TRAFFIC_MIN_UPTIME_SECONDS = 10 * 60
 
-def parse_uam_traffic_zero(screenshot):
-    """Return (metrics_found, zero_labels) from the three known screenshot rows."""
-    found = set()
-    zero = []
+def parse_uam_uptime_seconds(uptime_text):
+    """Parse Tmux or Docker uptime in numeric, abbreviated, or human-readable forms."""
+    lines = [line.strip() for line in (uptime_text or "").splitlines() if line.strip()]
+    units = (
+        (r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?|y)(?=\s|$)", 31536000),
+        (r"(\d+(?:\.\d+)?)\s*(?:months?|mos?)(?=\s|$)", 2592000),
+        (r"(\d+(?:\.\d+)?)\s*(?:weeks?|wks?|w)(?=\s|$)", 604800),
+        (r"(\d+(?:\.\d+)?)\s*(?:ngày|ngay|day(?:\(s\))?s?|d)(?=\s|$)", 86400),
+        (r"(\d+(?:\.\d+)?)\s*(?:giờ|gio|hours?|hrs?|h)(?=\s|$)", 3600),
+        (r"(\d+(?:\.\d+)?)\s*(?:phút|phut|minutes?|mins?|m)(?=\s|$)", 60),
+        (r"(\d+(?:\.\d+)?)\s*(?:giây|giay|seconds?|secs?|s)(?=\s|$)", 1),
+    )
+    parsed_values = []
+    for line in lines:
+        # Remove instance labels commonly used by the Agent for Tmux and Docker.
+        line = re.sub(r"^(?:Docker\s+[^:]+|Tmux\s+UAM)\s*[-:]\s*", "", line, flags=re.I)
+        line = re.sub(r"^(?:Up|uptime)\s+", "", line, flags=re.I)
+        line = re.sub(r"\b(?:about|around|approximately)\s+", "", line, flags=re.I)
+        line = re.sub(r"\b(?:an|a)\s+(?=(?:second|minute|hour|day|week|month|year)s?\b)", "1 ", line, flags=re.I)
+
+        # Clock-style durations: HH:MM:SS or MM:SS.
+        clock = re.fullmatch(r"\s*(\d+):(\d{1,2})(?::(\d{1,2}))?\s*", line)
+        if clock:
+            first, second, third = clock.groups()
+            parsed_values.append(int(first) * (3600 if third is not None else 60) + int(second) * (60 if third is not None else 1) + (int(third) if third is not None else 0))
+            continue
+
+        total = 0.0
+        found = False
+        for pattern, multiplier in units:
+            for match in re.finditer(pattern, line, re.I):
+                total += float(match.group(1)) * multiplier
+                found = True
+        if found:
+            parsed_values.append(int(total))
+            continue
+
+        # A bare numeric uptime is interpreted as minutes (matching common
+        # Tmux/Docker human-readable uptime displays such as '26 minutes').
+        if re.fullmatch(r"\d+(?:\.\d+)?", line):
+            parsed_values.append(int(float(line) * 60))
+    return max(parsed_values) if parsed_values else None
+
+def parse_uam_session_time_seconds(screenshot):
+    """Read the UAM instance session time directly from its screenshot."""
     for line in (screenshot or "").splitlines():
-        for label, pattern in TRAFFIC_ZERO_LABELS:
-            match = pattern.match(line)
-            if match:
-                found.add(label)
-                if int(match.group(1)) == 0 and int(match.group(2)) == 0:
-                    zero.append(label)
-                break
-    return bool(found), zero
+        for cell in re.split(r"[│┃|]", line):
+            cell = cell.strip()
+            match = re.match(r"^Session\s*time\s+(.+?)\s*$", cell, re.I)
+            if not match:
+                continue
+            value = match.group(1).strip()
+            days = 0
+            day_match = re.search(r"(\d+)\s*day(?:\(s\))?s?\b", value, re.I)
+            if day_match:
+                days = int(day_match.group(1))
+            clock = re.search(r"(?<!\d)(\d{1,}):([0-5]\d):([0-5]\d)(?!\d)", value)
+            if clock:
+                hours, minutes, seconds = map(int, clock.groups())
+                return days * 86400 + hours * 3600 + minutes * 60 + seconds
+            # Also accept session-time values such as "29 minutes" or "26m".
+            parsed = parse_uam_uptime_seconds(value)
+            if parsed is not None:
+                return days * 86400 + parsed
+    return None
+
+
+def parse_uam_traffic_alert(screenshot, uptime_text=None):
+    """Alert when any screenshot traffic value is below 1000 after 10m Session time."""
+    # Use Session time shown in uam_screenshot as the authoritative UAM uptime.
+    # Do not depend on the separate Agent uam_uptime field.
+    uptime_seconds = parse_uam_session_time_seconds(screenshot)
+    if not screenshot or uptime_seconds is None or uptime_seconds < TRAFFIC_MIN_UPTIME_SECONDS:
+        return False, []
+
+    low_fields = []
+    labels = (
+        (r"Packets\s*/\s*Bytes\s+received", ("Packets received", "Bytes received")),
+        (r"Packets\s*/\s*Bytes\s+sent", ("Packets sent", "Bytes sent")),
+        (r"Rx\s+rate\s*/\s*Tx\s+rate", ("Rx rate", "Tx rate")),
+    )
+    for line in screenshot.splitlines():
+        # Split the double-width terminal frame into independent cells.
+        for cell in re.split(r"[│┃|]", line):
+            cell = cell.strip()
+            for label_pattern, names in labels:
+                match = re.search(
+                    label_pattern + r"\s+([\d,]+)\s*/\s*([\d,]+)",
+                    cell, re.I
+                )
+                if match:
+                    values = [int(match.group(1).replace(",", "")),
+                              int(match.group(2).replace(",", ""))]
+                    low_fields.extend(
+                        name for name, value in zip(names, values)
+                        if value < TRAFFIC_ALERT_THRESHOLD
+                    )
+                    break
+    return bool(low_fields), low_fields
 
 def screenshot_has_processed(screenshot):
     """True only when the screenshot contains a positive numeric Processed block value."""
@@ -324,13 +411,11 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("UPDATE heartbeats SET uam_mining_status=?,uam_screenshot_processed=?,uam_logs_has_processed=? WHERE agent_id=?",
                             (mining_status, 1 if screenshot_has_processed(screenshot) else 0,
                              1 if re.search(r"\bProcessed\s+block\b", val("uam_logs"), re.I) else 0, aid))
-                metrics_found, zero_fields = parse_uam_traffic_zero(screenshot)
-                if metrics_found:
-                    if zero_fields:
-                        zero_since = (old["uam_traffic_zero_since"] if old and old["uam_traffic_zero_since"] else now)
-                        con.execute("UPDATE heartbeats SET uam_traffic_zero_since=?,uam_traffic_zero_fields=? WHERE agent_id=?", (zero_since, ", ".join(zero_fields), aid))
-                    else:
-                        con.execute("UPDATE heartbeats SET uam_traffic_zero_since=NULL,uam_traffic_zero_fields='' WHERE agent_id=?", (aid,))
+                traffic_alert, low_fields = parse_uam_traffic_alert(screenshot, val("uam_uptime"))
+                if traffic_alert:
+                    con.execute("UPDATE heartbeats SET uam_traffic_zero_since=?,uam_traffic_zero_fields=? WHERE agent_id=?", (now, ", ".join(low_fields), aid))
+                else:
+                    con.execute("UPDATE heartbeats SET uam_traffic_zero_since=NULL,uam_traffic_zero_fields='' WHERE agent_id=?", (aid,))
                 if old is None: con.execute("INSERT INTO events(agent_id,event,at) VALUES(?,?,?)", (aid, "first_heartbeat", now))
                 elif now - old["received_at"] > OFFLINE_AFTER: con.execute("INSERT INTO events(agent_id,event,at) VALUES(?,?,?)", (aid, "back_online", now))
             self.send_json(200, {"ok": True, "server_time": now})
@@ -404,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
                     "cpu_model":r["cpu_model"] or "","cpu_cores":r["cpu_cores"],"cpu_usage":r["cpu_usage"] or "",
                     "ram_total":r["ram_total"] or "","ram_used":r["ram_used"] or "","os_name":r["os_name"] or "",
                     "disk_total":r["disk_total"] or "","disk_used":r["disk_used"] or "",
-                    "uam_threads":r["uam_threads"],"uam_pbkey":r["uam_pbkey"] or "","uam_terminal":r["uam_terminal"] or "","uam_version":r["uam_version"] or "","uam_uptime":r["uam_uptime"] or "","uam_processed":r["uam_processed"] or "","uam_mining_status":r["uam_mining_status"] or "","uam_screenshot_processed":bool(r["uam_screenshot_processed"]),"uam_logs_has_processed":bool(r["uam_logs_has_processed"]),"network_interface":r["network_interface"] or "","network_inbound":r["network_inbound"] or "","network_outbound":r["network_outbound"] or "","has_uam_screenshot":bool(r["has_uam_screenshot"]),"uam_traffic_zero_since":r["uam_traffic_zero_since"],"uam_traffic_zero_fields":r["uam_traffic_zero_fields"] or "","uam_traffic_blocked":bool(r["uam_traffic_zero_since"] and now-r["uam_traffic_zero_since"]>=TRAFFIC_ZERO_ALERT_SECONDS),"uam_traffic_zero_minutes":max(0,(now-r["uam_traffic_zero_since"])//60) if r["uam_traffic_zero_since"] else 0,"isp":r["isp"] or "","org":r["org"] or ""})
+                    "uam_threads":r["uam_threads"],"uam_pbkey":r["uam_pbkey"] or "","uam_terminal":r["uam_terminal"] or "","uam_version":r["uam_version"] or "","uam_uptime":r["uam_uptime"] or "","uam_processed":r["uam_processed"] or "","uam_mining_status":r["uam_mining_status"] or "","uam_screenshot_processed":bool(r["uam_screenshot_processed"]),"uam_logs_has_processed":bool(r["uam_logs_has_processed"]),"network_interface":r["network_interface"] or "","network_inbound":r["network_inbound"] or "","network_outbound":r["network_outbound"] or "","has_uam_screenshot":bool(r["has_uam_screenshot"]),"uam_traffic_zero_since":r["uam_traffic_zero_since"],"uam_traffic_zero_fields":r["uam_traffic_zero_fields"] or "","uam_traffic_blocked":bool(r["uam_traffic_zero_since"]),"uam_traffic_zero_minutes":max(0,(now-r["uam_traffic_zero_since"])//60) if r["uam_traffic_zero_since"] else 0,"isp":r["isp"] or "","org":r["org"] or ""})
             self.send_json(200, {"total":len(result),"online":sum(x["status"]=="ONLINE" for x in result),
                 "offline":sum(x["status"]=="OFFLINE" for x in result),"last_block":last_block,"last_block_error":last_block_error,"servers":result}); return
         if path == "/api/events":
@@ -446,7 +531,7 @@ function uptimeSecondsForLine(s,line){
   {re:/(\d+(?:\.\d+)?)\s*(?:years?|yrs?|y)(?=\s|$)/g,f:31536000},
   {re:/(\d+(?:\.\d+)?)\s*(?:months?|mos?)(?=\s|$)/g,f:2592000},
   {re:/(\d+(?:\.\d+)?)\s*(?:weeks?|wks?|w)(?=\s|$)/g,f:604800},
-  {re:/(\d+(?:\.\d+)?)\s*(?:ngày|ngay|days?|d)(?=\s|$)/g,f:86400},
+  {re:/(\d+(?:\.\d+)?)\s*(?:ngày|ngay|day(?:\(s\))?s?|d)(?=\s|$)/g,f:86400},
   {re:/(\d+(?:\.\d+)?)\s*(?:giờ|gio|hours?|hrs?|h)(?=\s|$)/g,f:3600},
   {re:/(\d+(?:\.\d+)?)\s*(?:phút|phut|minutes?|mins?|m)(?=\s|$)/g,f:60},
   {re:/(\d+(?:\.\d+)?)\s*(?:giây|giay|seconds?|secs?|s)(?=\s|$)/g,f:1}
