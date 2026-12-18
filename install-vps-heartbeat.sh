@@ -90,7 +90,7 @@ TOKEN="$(cat "$TOKEN_FILE")"
 send_heartbeat() {
     local host uptime load memory disk uam cpu_model cpu_cores cpu_usage ram_total ram_used os_name disk_total disk_used
     local net_interface net_rx_before net_tx_before net_rx_after net_tx_after net_inbound net_outbound
-    local uam_threads uam_pbkey uam_terminal uam_version uam_uptime uam_processed uam_logs uam_screenshot tmux_uam docker_ids docker_count container container_name container_pbkey container_version tmux_pbkey tmux_version tmux_created elapsed docker_running docker_name docker_status tmux_block docker_block tmux_log container_image
+    local uam_threads uam_pbkey uam_terminal uam_version uam_uptime uam_processed uam_logs uam_screenshot tmux_uam docker_ids docker_count container container_name container_pbkey container_version tmux_pbkey tmux_version tmux_created elapsed docker_running docker_name docker_status tmux_block docker_block tmux_log container_image docker_network container_networks
     host="$(hostname 2>/dev/null || echo unknown)"
     uptime="$(cut -d' ' -f1 /proc/uptime 2>/dev/null | cut -d. -f1)"; uptime="${uptime:-0}"
     load="$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo unknown)"
@@ -140,7 +140,7 @@ send_heartbeat() {
     else uam="docker_unavailable"; fi
     # Detect UAM running in the known tmux session and Docker containers based on the requested image.
     tmux_uam=0; docker_ids=""; docker_count=0
-    uam_threads=0; uam_pbkey=""; uam_terminal=""; uam_version=""; uam_uptime=""; uam_processed=""; uam_logs=""; uam_screenshot=""
+    uam_threads=0; uam_pbkey=""; uam_terminal=""; uam_version=""; uam_uptime=""; uam_processed=""; uam_logs=""; uam_screenshot=""; docker_network=""
     if command -v tmux >/dev/null 2>&1 && tmux has-session -t Utopia 2>/dev/null; then
         tmux_uam=1
         uam_threads=1
@@ -186,6 +186,11 @@ send_heartbeat() {
                 container_name="$(docker inspect -f '{{.Name}}' "$container" 2>/dev/null | sed 's#^/##')"; container_name="${container_name:-$container}"
                 container_image="$(docker inspect -f '{{.Config.Image}}' "$container" 2>/dev/null || true)"
                 container_image="${container_image:-không đọc được image}"
+                # Read the Docker network(s) attached to this UAM container.
+                container_networks="$(docker inspect -f '{{range $name, $conf := .NetworkSettings.Networks}}{{$name}} {{end}}' "$container" 2>/dev/null | xargs)"
+                if [[ -n "$container_networks" ]]; then
+                    docker_network+="${docker_network:+$'\n'}${container_name}: ${container_networks}"
+                fi
 				docker exec "$container" tmux resize-window \
 					-t Utopia -x 200 -y 60 >/dev/null 2>&1 || true
 			
@@ -263,7 +268,8 @@ send_heartbeat() {
       --data-urlencode "uam_screenshot=$uam_screenshot" \
       --data-urlencode "network_interface=$net_interface" \
       --data-urlencode "network_inbound=$net_inbound" \
-      --data-urlencode "network_outbound=$net_outbound" >/dev/null
+      --data-urlencode "network_outbound=$net_outbound" \
+      --data-urlencode "docker_network=$docker_network" >/dev/null
 }
 while true; do
     if ! send_heartbeat; then echo "$(date -Is) heartbeat failed for $AGENT_ID" >&2; fi
